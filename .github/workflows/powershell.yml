@@ -10,17 +10,16 @@ permissions:
 jobs:
   validate:
     runs-on: windows-latest
-    strategy:
-      matrix:
-        shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Parse PowerShell scripts
-        shell: ${{ matrix.shell }}
+      - name: Parse scripts with Windows PowerShell 5.1
+        shell: powershell
+        run: ./tools/Test-PowerShellSyntax.ps1
+      - name: Parse scripts with PowerShell 7
+        shell: pwsh
         run: ./tools/Test-PowerShellSyntax.ps1
       - name: Test Microsoft 365 scripts
-        if: matrix.shell == 'pwsh'
         shell: pwsh
         run: ./tools/Test-Microsoft365.ps1
