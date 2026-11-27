@@ -1,37 +1,59 @@
-$ExportPathName = 'C:\temp\office365-spaceusage.csv'
+#Requires -Version 7.4
+#Requires -Modules @{ ModuleName = 'ExchangeOnlineManagement'; ModuleVersion = '3.5.0' }
+<#
+.SYNOPSIS
+    Reports mailbox size and item count from Exchange Online.
+.DESCRIPTION
+    Connect using Connect-ExchangeOnline before running. By default reports primary user and shared
+    mailboxes. Size in bytes is included when Exchange supplies it in the serialized statistics.
+.EXAMPLE
+    .\Get-MailboxUsage.ps1 -CsvPath .\mailbox-usage.csv
+#>
+[CmdletBinding()]
+param(
+    [ValidateNotNullOrEmpty()]
+    [string[]]$Identity,
 
-function Invoke-Office365TenantLogon {
- #### Pop-up a dialog for username and request your password
- $cred = Get-Credential
- #### Import the Local Microsoft Online PowerShell Module Cmdlets and Connect to O365 Online
- Import-Module MSOnline
- Connect-MsolService -Credential $cred
- #### Establish an Remote PowerShell Session to Exchange Online
- $msoExchangeURL = “https://ps.outlook.com/powershell/”
- $session = New-PSSession -ConfigurationName Microsoft.Exchange -ConnectionUri $msoExchangeURL -Credential $cred -Authentication Basic -AllowRedirection
- Import-PSSession $session -AllowClobber
- }
+    [ValidateNotNullOrEmpty()]
+    [string]$CsvPath
+)
 
-function Invoke-Office365TenantLogoff {
- #### Remove the Remote PowerShell Session to Exchange Online ----
- Get-PsSession | Remove-PsSession
- #Remove-PsSession $session
- }
+. "$PSScriptRoot/Private/ExchangeOnline.ps1"
+Assert-ExchangeOnlineConnection
 
-    
-#Connect to Office 365 Tenant
-Invoke-Office365TenantLogon
+$mailboxes = if ($Identity) {
+    foreach ($mailboxId in $Identity) {
+        Get-AdminExchangeMailbox -Identity $mailboxId
+    }
+} else {
+    Get-EXOMailbox -RecipientTypeDetails UserMailbox, SharedMailbox -ResultSize Unlimited -ErrorAction Stop
+}
 
-#List all mail accounts
-Get-Mailbox -ResultSize Unlimited |
-Get-MailboxStatistics |
-Select DisplayName, `
+$report = foreach ($mailbox in $mailboxes) {
+    $address = [string]$mailbox.PrimarySmtpAddress
+    if ([string]::IsNullOrWhiteSpace($address)) {
+        throw "Mailbox '$($mailbox.DisplayName)' has no primary SMTP address."
+    }
 
-@{name="TotalItemSize (MB)"; expression={[math]::Round( `
-($_.TotalItemSize.ToString().Split("(")[1].Split(" ")[0].Replace(",","")/1MB),2)}}, `
-ItemCount |
-Sort "TotalItemSize (MB)" -Descending |
-Export-CSV -Path $ExportPathName -Encoding UTF8 -NoType -Force
+    $statistics = Get-EXOMailboxStatistics -PrimarySmtpAddress $address -ErrorAction Stop
+    $sizeText = [string]$statistics.TotalItemSize
+    $bytes = $null
+    if ($sizeText -match '\((?<size>[0-9][0-9\p{Zs}.,]*)\s+[^)]+\)\s*$') {
+        $bytes = [long]($Matches.size -replace '[^0-9]', '')
+    }
 
-#Disconnect to Office 365 Tenant
-Invoke-Office365TenantLogoff
+    [pscustomobject]@{
+        DisplayName          = $mailbox.DisplayName
+        PrimarySmtpAddress   = $address
+        RecipientTypeDetails = $mailbox.RecipientTypeDetails
+        TotalItemSize        = $sizeText
+        TotalItemSizeBytes   = $bytes
+        ItemCount            = $statistics.ItemCount
+    }
+}
+
+$report = $report | Sort-Object TotalItemSizeBytes -Descending
+if ($CsvPath -and $report) {
+    $report | Export-Csv -LiteralPath $CsvPath -NoTypeInformation -Encoding utf8 -NoClobber -ErrorAction Stop
+}
+$report

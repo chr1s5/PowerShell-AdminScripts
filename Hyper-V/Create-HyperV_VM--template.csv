@@ -1,0 +1,2 @@
+Name;DiskCapacityInGB;Generation;CPUNb;StartupRAMinMB;MinimumRAMinMB;SwitchName
+DemoVM;64;2;2;4096;2048;LabSwitch

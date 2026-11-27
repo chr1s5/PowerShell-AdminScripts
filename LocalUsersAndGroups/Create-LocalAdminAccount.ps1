@@ -1,114 +1,59 @@
-﻿#requires -version 2
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+#Requires -Modules Microsoft.PowerShell.LocalAccounts
 <#
 .SYNOPSIS
-  Create a local admin user, with local admin group adaptation
-
+    Creates a local Windows user and grants membership in the local Administrators group.
 .DESCRIPTION
-  Create a local admin user, with local admin group adaptation
-
-.INPUTS
-  <None>
-
-.OUTPUTS
-  <None>
-     
-   
-.NOTES
-  Version:        0.1
-  Author:         ALBERT Jean-Marc
-  Creation Date:  08/04/2016 (DD/MM/YYYY)
-  Purpose/Change: 1.0 - 2016.04.08 - ALBERT Jean-Marc - Initial script development
-                    
-                                                  
-.SOURCES
-  <None>
-  
-  
+    If the named local account already exists, adds membership if needed and preserves its password
+    and settings. Requires 64-bit PowerShell on a 64-bit Windows installation.
+.PARAMETER Name
+    Exact local account name.
+.PARAMETER Password
+    SecureString used when creating the account.
+.PARAMETER Description
+    Optional description for a newly created account.
 .EXAMPLE
-  <None>
-
+    .\Create-LocalAdminAccount.ps1 -Name 'OpsAdmin' -Password (Read-Host -AsSecureString 'New password') -WhatIf
+.NOTES
+    Original script by ALBERT Jean-Marc.
 #>
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param(
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string]$Name,
 
-#---------------------------------------------------------[Initialisations]--------------------------------------------------------
-Set-StrictMode -version Latest
+    [Parameter(Mandatory)]
+    [ValidateNotNull()]
+    [securestring]$Password,
 
-#Set Error Action to Silently Continue
-$ErrorActionPreference = "SilentlyContinue"
+    [ValidateLength(0, 48)]
+    [string]$Description
+)
 
-#----------------------------------------------------------[Declarations]----------------------------------------------------------
-
-$scriptVersion = "0.1"
-
-$userName = "test"
-$password = "P@ssw0rd!!"
-$description = 'TYPE_A_DESCRIPTION'
-
-$computer = $Env:COMPUTERNAME
-
-#-----------------------------------------------------------[Functions]------------------------------------------------------------
-
-function LocalGroupExist ($groupName) { 
- return [ADSI]::Exists("WinNT://$Env:COMPUTERNAME/$groupName,group")
+$administrators = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction Stop
+$account = Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -eq $Name }
+$members = @(Get-LocalGroupMember -Group $administrators -ErrorAction Stop)
+if ($account -and $account.SID -in $members.SID) {
+    Write-Verbose "'$Name' is already a member of '$($administrators.Name)'."
+    return
 }
 
-function LocalUserExist ($userName) {
-  # Local user account creation:
-  $colUsers = ($Computer.psbase.children | Where-Object {$_.psBase.schemaClassName -eq "User"} | Select-Object -expand Name)
-  $userFound = $colUsers -contains $userName
-  return $userFound
+$operation = "Add local account to '$($administrators.Name)'"
+if (-not $account) {
+    $operation = "Create local account and add it to '$($administrators.Name)'"
 }
 
-function CreateLocalUser ($userName,$password) {
- $userExist = LocalUserExist($userName)
- 
- if($userExist -eq $false)
- {
-  $User = $Computer.Create("User", $userName)
-  $User.SetPassword($password)
-  $User.SetInfo()
-  $User.FullName = $userName
-  $User.SetInfo()
-  $user.description = $description
-  $user.SetInfo()
-  $User.UserFlags = 64 + 65536 # ADS_UF_PASSWD_CANT_CHANGE + ADS_UF_DONT_EXPIRE_PASSWD
-  $User.SetInfo()
- }
- else {
-  "User : $userName already exist."
- }
+if ($PSCmdlet.ShouldProcess("$env:COMPUTERNAME\$Name", $operation)) {
+    if (-not $account) {
+        $newUserParameters = @{ Name = $Name; Password = $Password; ErrorAction = 'Stop' }
+        if ($PSBoundParameters.ContainsKey('Description')) {
+            $newUserParameters.Description = $Description
+        }
+        $account = New-LocalUser @newUserParameters -Confirm:$false
+    }
+
+    Add-LocalGroupMember -Group $administrators -Member $account -Confirm:$false -ErrorAction Stop
+    Write-Verbose "Added '$Name' to '$($administrators.Name)'."
 }
-
-function AddUserToGroup ($groupName, $userName) {
- $group = [ADSI]"WinNT://$Env:COMPUTERNAME/$groupName"
- $user = [ADSI]"WinNT://$Env:COMPUTERNAME/$userName"
- $memberExist = CheckGroupMember $groupName $userName
- if($memberExist -eq $false)
- {
-  $group = [ADSI]"WinNT://$Env:COMPUTERNAME/$groupName"  
-  $user = [ADSI]"WinNT://$Env:COMPUTERNAME/$userName" 
-  $group.Add($user.Path)
- }
-}
-
-#----------------------------------------------------------[Execution]----------------------------------------------------------
-
-#Get local admin group
- $LocalAdminGroup = (get-wmiobject win32_group | Where-Object {$_.Name -Like "Administr*"}).Name
-
- #Create $userName local account
- CreateLocalUser $userName $password
- 
- #Check $userName local account creation
-  $IsAccountExist = LocalUserExist($userName)
-  if($IsAccountExist -eq $true)
-  {
-   "$userName now exist"
-  }
-  else
-  {
-   "/!\ Error: $userName don't exist /!\"
-  }
- 
- 
- #Add $userName local account to local admin group
- AddUserToGroup $LocalAdminGroup

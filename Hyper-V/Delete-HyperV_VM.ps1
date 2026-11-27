@@ -1,113 +1,73 @@
-﻿#requires -version 2
+#Requires -Version 5.1
+#Requires -Modules Hyper-V
 <#
 .SYNOPSIS
-  Delete Hyper-V VM with an input .CSV file
-
+    Removes virtual machines listed in a CSV from the local Hyper-V host.
 .DESCRIPTION
-  Delete Hyper-V Virtual Machines listed on an input .CSV file (contains Name)
-
-.INPUTS
- .CSV file selected by user during the script
-
-.OUTPUTS
-  Create transcript log file similar to $ScriptDir\[SCRIPTNAME]_[YYYY_MM_DD]_[HHhMMmSSs].log
-
-.NOTES
-  Version:        1.0
-  Author:         ALBERT Jean-Marc
-  Creation Date:  26/08/2015
-  Purpose/Change: 2015.08.26 - ALBERT Jean-Marc - Initial script development
-                                                 
-  
+    Validates all VM names before making changes. Each VM must be shut down first.
+    Hyper-V removes the VM configuration and handles any checkpoints. Virtual hard disks are retained.
+.PARAMETER CsvPath
+    Path to a CSV with a Name column containing the exact VM names.
+.PARAMETER Delimiter
+    CSV field separator. Defaults to semicolon for compatibility with existing VM lists.
 .EXAMPLE
-  <None>
+    .\Delete-HyperV_VM.ps1 -CsvPath .\VMs.csv -WhatIf
+.NOTES
+    Original script by ALBERT Jean-Marc.
 #>
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param(
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string]$CsvPath,
 
-#---------------------------------------------------------[Initialisations]--------------------------------------------------------
+    [char]$Delimiter = ';'
+)
 
-#Set Error Action to Silently Continue
-$ErrorActionPreference = "SilentlyContinue"
-
-#----------------------------------------------------------[Declarations]----------------------------------------------------------
-
-#Script Version
-$sScriptVersion = "1.0"
-
-#Write script directory path on "ScriptDir" variable
-$ScriptDir = Split-Path -Path $MyInvocation.MyCommand.Definition -Parent
-
-# Log file creation, similar to $ScriptDir\[SCRIPTNAME]_[YYYY_MM_DD].log
-$ActualDate = Get-Date -uformat %Y_%m_%d
-$ScriptLogFile = "$ScriptDir\$([System.IO.Path]::GetFileNameWithoutExtension($MyInvocation.MyCommand.Definition))" + "_" + $ActualDate + ".log"
-
-# Declare Environment and Hyper-V parameters
-$VMLoc = "E:\Hyper-V\"
-
-#-----------------------------------------------------------[Functions]------------------------------------------------------------
-function Stop-TranscriptOnLog
-{
-	Stop-Transcript
-	# Add EOL required for Notepad.exe application usage
-	[string]::Join("`r`n", (Get-Content $ScriptLogFile)) | Out-File $ScriptLogFile
+$records = @(Import-Csv -LiteralPath $CsvPath -Delimiter $Delimiter -ErrorAction Stop)
+if ($records.Count -eq 0 -or 'Name' -notin $records[0].PSObject.Properties.Name) {
+    throw 'The CSV must contain a Name column and at least one virtual machine.'
 }
 
-function Select-FileDialog
-{
-	param ([string]$Title, [string]$Filter = "All files *.*|*.*")
-	[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null
-	$fileDialogBox = New-Object Windows.Forms.OpenFileDialog
-	$fileDialogBox.ShowHelp = $false
-	$fileDialogBox.initialDirectory = $ScriptDir
-	$fileDialogBox.filter = $Filter
-	$fileDialogBox.Title = $Title
-	$Show = $fileDialogBox.ShowDialog()
-	
-	If ($Show -eq "OK")
-	{
-		Return $fileDialogBox.FileName
-	}
-	Else
-	{
-		Write-Error "Canceled operation"
-		[System.Windows.Forms.MessageBox]::Show("Script is not able to continue. Operation stopped.", "Operation canceled", 0, [Windows.Forms.MessageBoxIcon]::Error)
-		Stop-TranscriptOnLog
-		Exit
-	}
-	
+$vmsByName = @{}
+foreach ($vm in Get-VM -ErrorAction Stop) {
+    if ($vmsByName.ContainsKey($vm.Name)) {
+        $vmsByName[$vm.Name] = $null
+    } else {
+        $vmsByName[$vm.Name] = $vm
+    }
 }
 
-#------------------------------------------------------------[Actions]-------------------------------------------------------------
-# Start of log completion
-Start-Transcript $ScriptLogFile | Out-Null
+$seenIds = [System.Collections.Generic.HashSet[guid]]::new()
+$targets = foreach ($record in $records) {
+    if ([string]::IsNullOrWhiteSpace($record.Name)) {
+        throw 'The CSV contains an empty virtual machine name.'
+    }
 
-# Import CSV file
-[System.Windows.Forms.MessageBox]::Show(
-"
-Select on this window the CSV file who contains VM names.
-Its content must be similar to:
-  
-Name			(Required line)
-VM01
-VM02
-VM03
-", "VM list", 0, [Windows.Forms.MessageBoxIcon]::Question)
+    if (-not $vmsByName.ContainsKey($record.Name)) {
+        throw "No local virtual machine named '$($record.Name)' was found."
+    }
 
-$CSVInputFile = Select-FileDialog -Title "Select CSV file" -Filter "CSV File (*.csv) |*.csv"
+    $vm = $vmsByName[$record.Name]
+    if (-not $vm) {
+        throw "More than one local virtual machine is named '$($record.Name)'."
+    }
 
-# Import VM parameters list
-$csvValues = Import-Csv $CSVInputFile -Delimiter ';'
+    if ($vm.State -ne 'Off') {
+        throw "Virtual machine '$($vm.Name)' must be shut down before removal."
+    }
 
-# Delete Virtual Machines
-foreach ($VMList in $VMList)
-{
-	$VMName = $VMList.Name
-	# Stop, Delete VM & VHDX
-	Get-VM $VMName | %{ Stop-VM -VM $_ -Force; Remove-VM -VM $_ -Force; Remove-Item -Path $_.Path -Recurse -Force }
+    if ($seenIds.Add($vm.Id)) {
+        $vm
+    }
 }
 
-# Get VM
-Get-VM | Sort-Object Name | Select Name, State, CPUUsage, MemoryAssigned | Export-CliXML $ScriptDir\Get-VM.xml
-Import-CliXML $ScriptDir\Get-VM.xml | Out-GridView -Title Get-VM -PassThru
-
-# Stop the log transcript
-Stop-TranscriptOnLog
+foreach ($vm in $targets) {
+    if ($PSCmdlet.ShouldProcess($vm.Name, 'Remove Hyper-V virtual machine')) {
+        $currentVm = Get-VM -Id $vm.Id -ErrorAction Stop
+        if ($currentVm.State -ne 'Off') {
+            throw "Virtual machine '$($vm.Name)' changed state before removal."
+        }
+        Remove-VM -VM $currentVm -Confirm:$false -ErrorAction Stop
+    }
+}

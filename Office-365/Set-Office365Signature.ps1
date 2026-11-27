@@ -1,19 +1,45 @@
-$SigFile = "SigTemplate.htm"
-$temp = Get-Content -Path $Sigfile -ReadCount 0
+#Requires -Version 7.4
+#Requires -Modules @{ ModuleName = 'ExchangeOnlineManagement'; ModuleVersion = '3.5.0' }
+<#
+.SYNOPSIS
+    Sets the Outlook on the web HTML signature for specific Exchange Online mailboxes.
+.DESCRIPTION
+    Connect using Connect-ExchangeOnline first. This script uses the documented signature settings
+    for organizations where roaming signatures are already postponed. Confirm that Outlook on the
+    web uses these settings in your tenant before running. Pass a UTF-8 HTML file.
+.EXAMPLE
+    .\Set-Office365Signature.ps1 -Identity alex@example.com -HtmlPath .\Signature.htm -WhatIf
+#>
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param(
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string[]]$Identity,
 
-#Connect to Office 365 Tenant
-$Cred = Get-Credential
-$Session = New-PSSession -ConfigurationName Microsoft.Exchange -ConnectionUri https://ps.outlook.com/powershell/ -Credential $Cred -Authentication Basic –AllowRedirection
-Import-PSSession $Session
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string]$HtmlPath
+)
 
-#Import the active directory module which is needed for Get-ADUser
-Import-Module ActiveDirectory
+$html = Get-Content -LiteralPath $HtmlPath -Raw -Encoding utf8 -ErrorAction Stop
+if ([string]::IsNullOrWhiteSpace($html)) {
+    throw 'The signature file is empty.'
+}
 
-#Import active AD users with defined e-mail address
-$users = Get-ADUser -filter * -Properties * | Where-Object {($_.Enabled) -eq "True" -AND ($_.EmailAddress -ne $null)}
+. "$PSScriptRoot/Private/ExchangeOnline.ps1"
+Assert-ExchangeOnlineConnection
+$organization = Get-OrganizationConfig -ErrorAction Stop
+if ($organization.PostponeRoamingSignaturesUntilLater -ne $true) {
+    throw 'The tenant does not report postponed roaming signatures. This script requires the legacy Outlook on the web signature settings.'
+}
 
-#Add signature template to all selected AD users, and active AutoAddSignature on new e-mail
-foreach ($user in $users) {
-    $Office365ID =  $user.EmailAddress.Split("@")[0]
-    Set-MailboxMessageConfiguration -identity $Office365ID -SignatureHtml $temp -AutoAddSignature $True    
+$addresses = foreach ($mailboxId in $Identity) {
+    $mailbox = Get-AdminExchangeMailbox -Identity $mailboxId -RecipientType UserMailbox
+    [string]$mailbox.PrimarySmtpAddress
+}
+
+foreach ($address in $addresses | Sort-Object -Unique) {
+    if ($PSCmdlet.ShouldProcess($address, 'Set Outlook on the web signature and enable it for new messages')) {
+        Set-MailboxMessageConfiguration -Identity $address -SignatureHtml $html -AutoAddSignature $true -Confirm:$false -ErrorAction Stop
     }
+}

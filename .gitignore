@@ -1,0 +1,10 @@
+# Local reports and test results
+/reports/
+TestResults/
+*.log
+
+# Local credential files
+*.key
+*.pfx
+*.p12
+.env

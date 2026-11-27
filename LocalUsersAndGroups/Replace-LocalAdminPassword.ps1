@@ -1,80 +1,32 @@
-﻿#requires -version 2
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+#Requires -Modules Microsoft.PowerShell.LocalAccounts
 <#
 .SYNOPSIS
-  Replace password of local admin account
-
+    Changes the password of the built-in local Administrator account.
 .DESCRIPTION
-  Get local account (user object) with $childObjectSID ends with "-500" (Admin account) then replace password
-
-.INPUTS
-  <None>
-
-.OUTPUTS
-  <None>
-   
-   
-.NOTES
-  Version:        0.1
-  Author:         ALBERT Jean-Marc
-  Creation Date:  29/04/2016 (DD/MM/YYYY)
-  Purpose/Change: 1.0 - 2016.04.29 - ALBERT Jean-Marc - Initial script development
-                    
-                                                  
-.SOURCES
-  <None>
-  
-  
+    Looks up the built-in account by its SID, including on systems where the account was renamed.
+    Requires 64-bit PowerShell on a 64-bit Windows installation.
+.PARAMETER Password
+    New password as a SecureString.
 .EXAMPLE
-  <None>
-
+    .\Replace-LocalAdminPassword.ps1 -Password (Read-Host -AsSecureString 'New password') -WhatIf
+.NOTES
+    Original script by ALBERT Jean-Marc.
 #>
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param(
+    [Parameter(Mandatory)]
+    [ValidateNotNull()]
+    [securestring]$Password
+)
 
-#---------------------------------------------------------[Initialisations]--------------------------------------------------------
-Set-StrictMode -version Latest
-
-#Set Error Action to Silently Continue
-$ErrorActionPreference = "SilentlyContinue"
-
-#----------------------------------------------------------[Declarations]----------------------------------------------------------
-
-$scriptName = [System.IO.Path]::GetFileName($scriptFile)
-$scriptVersion = "0.1"
-
-$ComputerName = $env:COMPUTERNAME
-$Computer = [ADSI] "WinNT://$ComputerName,Computer"
-$DecodedPassword = "Str0n6P@ssw0rd!!"
-
-#-----------------------------------------------------------[Execution]------------------------------------------------------------
-Write-Host "======================================================="
-Write-Host {}{}{}{}{}{}{}{}{}{}{}{}"$scriptName"
-Write-Host "======================================================="
-
-
-#Get local admin account name
-Write-Progress -Activity "Get local admin account name" -status "Running..." -id 1 
-foreach ( $childObject in $Computer.Children ) {
-  # Skip objects that are not users.
-  if ( $childObject.Class -ne "User" ) {
-    continue
-  }  
-  $type = "System.Security.Principal.SecurityIdentifier"
-  # BEGIN CALLOUT A
-  $childObjectSID = new-object $type($childObject.objectSid[0],0)
-  # END CALLOUT A
-  if ( $childObjectSID.Value.EndsWith("-500") ) {
-    $LocalAdminAccount = $($childObject.Name[0])
-    break
-  }   
+$administrator = Get-LocalUser -ErrorAction Stop | Where-Object { $_.SID.Value -like 'S-1-5-21-*-500' }
+if (-not $administrator) {
+    throw 'The built-in local Administrator account could not be found.'
 }
 
-#Show local Admin account
-Write-Progress -Activity "Show local Admin account" -status "Running..." -id 1 
-Write-Host -ForegroundColor Green "Local user account: $LocalAdminAccount"
-
-#Define new password to local Admin account
-Write-Progress -Activity "Define new password to local Admin account" -status "Running..." -id 1 
-$Computer
-$User = [adsi]"WinNT://$ComputerName/$LocalAdminAccount,user"
-$User.SetPassword($DecodedPassword)
-$User.SetInfo()
-Write-Host -ForegroundColor Green "Password changed successfully"
+if ($PSCmdlet.ShouldProcess("$env:COMPUTERNAME\$($administrator.Name)", 'Change password')) {
+    Set-LocalUser -SID $administrator.SID -Password $Password -Confirm:$false -ErrorAction Stop
+    Write-Verbose "Updated the password for '$($administrator.Name)'."
+}

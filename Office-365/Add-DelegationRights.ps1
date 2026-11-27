@@ -1,151 +1,107 @@
-# Work in progress for this script, be careful with it!
+#Requires -Version 7.4
+#Requires -Modules @{ ModuleName = 'ExchangeOnlineManagement'; ModuleVersion = '3.5.0' }
+<#
+.SYNOPSIS
+    Grants Full Access and optional Send As on Exchange Online shared mailboxes.
+.DESCRIPTION
+    Connect using Connect-ExchangeOnline first. CSV columns are UserEmailAddress, SharedboxName,
+    SendAs and Automapping. The last two accept Yes/No, Oui/Non or True/False. Existing Full Access
+    and its automapping setting are preserved. This script only grants rights.
+.EXAMPLE
+    .\Add-DelegationRights.ps1 -CsvPath .\delegation.csv -WhatIf
+#>
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+param(
+    [Parameter(Mandatory)]
+    [ValidateNotNullOrEmpty()]
+    [string]$CsvPath,
 
-Add-Type -AssemblyName System.Windows.Forms
+    [char]$Delimiter = ';'
+)
 
-$PathDesktop = 'C:' + $env:HOMEPATH + '\Desktop'
+. "$PSScriptRoot/Private/ExchangeOnline.ps1"
 
-function Connect-EXOnline
-{
-	#Define URL to contact Office 365
-	$Office365URL = "https://ps.outlook.com/powershell"
-	
-	#Imports the installed Azure Active Directory module.
-	Import-Module MSOnline
-	
-	#Capture administrative credential for future connections.
-	$Office365Credentials = Get-Credential -Message "Enter your Office 365 admin credentials"
-	
-	#Establishes Online Services connection to Office 365 Management Layer.
-	Connect-MsolService -Credential $Office365Credentials
-	
-	#Creates an Exchange Online session using defined credential.
-	$EXOSession = New-PSSession -ConfigurationName Microsoft.Exchange -ConnectionUri $Office365URL -Credential $Office365Credentials -Authentication Basic -AllowRedirection -Name "Exchange Online"
-	
-	#This imports the Office 365 session into your active Shell.
-	Import-PSSession $EXOSession
+function ConvertFrom-DelegationFlag {
+    param([string]$Value, [string]$Column, [bool]$Default)
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        return $Default
+    }
+    switch ($Value.Trim()) {
+        { $_ -in 'Yes', 'Oui', 'True' } { return $true }
+        { $_ -in 'No', 'Non', 'False' } { return $false }
+        default { throw "Invalid value '$Value' in column '$Column'." }
+    }
 }
 
-function Disconnect-EXOnline
-{
-	Remove-PSSession -Name "Exchange Online"
+$rows = @(Import-Csv -LiteralPath $CsvPath -Delimiter $Delimiter -Encoding utf8 -ErrorAction Stop)
+$requiredColumns = 'UserEmailAddress', 'SharedboxName', 'SendAs', 'Automapping'
+if (-not $rows -or ($requiredColumns | Where-Object { $_ -notin $rows[0].PSObject.Properties.Name })) {
+    throw "The CSV needs at least one row and these columns: $($requiredColumns -join ', ')."
 }
 
-function Select-FileDialog
-{
-	[CmdletBinding()]
-	param ([string]$Title,
-		[string]$Filter = 'All files *.*|*.*')
-	Add-Type -AssemblyName System.Windows.Forms | Out-Null
-	$fileDialogBox = New-Object -TypeName Windows.Forms.OpenFileDialog
-	$fileDialogBox.ShowHelp = $false
-	$fileDialogBox.initialDirectory = $PathDesktop
-	$fileDialogBox.filter = $Filter
-	$fileDialogBox.Title = $Title
-	$Show = $fileDialogBox.ShowDialog()
-	
-	if ($Show -eq 'OK')
-	{
-		Return $fileDialogBox.FileName
-	}
-	Else
-	{
-		Write-Error -Message 'Opération annulée'
-		[Windows.Forms.MessageBox]::Show("Le script n'est pas en mesure de continuer. Opération stoppée.", 'Opération stoppée', 0, [Windows.Forms.MessageBoxIcon]::Error)
-		Stop-TranscriptOnLog
-		Exit
-	}
+$requested = foreach ($row in $rows) {
+    if ([string]::IsNullOrWhiteSpace($row.UserEmailAddress) -or [string]::IsNullOrWhiteSpace($row.SharedboxName)) {
+        throw 'Each row needs a delegate and a shared mailbox.'
+    }
+    [pscustomobject]@{
+        Delegate    = $row.UserEmailAddress.Trim()
+        Mailbox     = $row.SharedboxName.Trim()
+        SendAs      = ConvertFrom-DelegationFlag $row.SendAs SendAs $false
+        AutoMapping = ConvertFrom-DelegationFlag $row.Automapping Automapping $true
+    }
 }
 
-# Disclaimer
-$Disclaimer = [Windows.Forms.MessageBox]::Show(
-	"
-Ce script a pour but de déléguer des droits sur une boîte partagée.
-Pour cela, il injecte des données venant d'un fichier .csv directement sur Office 365.
+Assert-ExchangeOnlineConnection
+$seen = @{}
+$grants = foreach ($request in $requested) {
+    $mailbox = Get-AdminExchangeMailbox -Identity $request.Mailbox -RecipientType SharedMailbox
+    $delegates = @(Get-EXORecipient -Identity $request.Delegate -ErrorAction Stop)
+    if ($delegates.Count -ne 1 -or -not $delegates[0].PrimarySmtpAddress) {
+        throw "Expected one mail-enabled delegate for '$($request.Delegate)'."
+    }
 
+    $address = [string]$mailbox.PrimarySmtpAddress
+    $delegate = [string]$delegates[0].PrimarySmtpAddress
+    $key = "$address|${delegate}"
+    if ($seen.ContainsKey($key)) {
+        $prior = $seen[$key]
+        if ($request.SendAs -ne $prior.SendAs -or $request.AutoMapping -ne $prior.AutoMapping) {
+            throw "Conflicting requests for '$delegate' on '$address'."
+        }
+        continue
+    }
+    $seen[$key] = $request
 
-									/!\ Attention /!\
+    $fullAccess = @(Get-MailboxPermission -Identity $address -User $delegate -ErrorAction Stop |
+        Where-Object { 'FullAccess' -in $_.AccessRights })
+    if ($fullAccess | Where-Object Deny) {
+        throw "A Full Access deny entry exists for '$delegate' on '$address'."
+    }
+    $needsSendAs = $false
+    if ($request.SendAs) {
+        $sendAs = @(Get-RecipientPermission -Identity $address -Trustee $delegate -ErrorAction Stop |
+            Where-Object { 'SendAs' -in $_.AccessRights })
+        if ($sendAs | Where-Object AccessControlType -eq 'Deny') {
+            throw "A Send As deny entry exists for '$delegate' on '$address'."
+        }
+        $needsSendAs = -not $sendAs
+    }
 
-Si vous n'êtes pas sûr des actions à mener, ou de l'impact sur la messagerie, quitter ce script dès à présent.
-
-Souhaitez-vous continuer ?
-
-
-", 'Boîte partagée', 1, [Windows.Forms.MessageBoxIcon]::Question)
-If ($Disclaimer -eq "OK")
-{
-	Write-Information 'Patientez, traitement en cours ...'
-}
-Else
-{
-	Write-Error -Message 'Opération annulée'
-	[Windows.Forms.MessageBox]::Show("Le script n'est pas en mesure de continuer. Opération stoppée.", 'Opération stoppée', 0, [Windows.Forms.MessageBoxIcon]::Error)
-	Stop-TranscriptOnLog
-	Exit
-}
-
-
-
-# Start a connection to Office 365
-Connect-EXOnline
-
-# Import CSV file
-[Windows.Forms.MessageBox]::Show(
-	"
-Sélectionner dans cette fenêtre le fichier contenant :
-  - L'adresse e-mail du nom de l'utilisateur à attacher à une boîte partagée
-  - Le nom de la boîte partagée concernée
-  - Si la boîte partagée doit s'automonter (mapping)
-  - Si l'utilisateur a tous les droits sur la boîte partagée
-  - Si l'utilisateur est en mesure d'envoyer des messages 'de la part de'
-
-
-Le fichier doit être de la forme suivante :
-
-UserEmailAddress	SharedboxName	SendAs	Automapping
-john.doe@dom.com	Production		Yes		No
-jane.roe@dom.com	Production		No		Yes
-
-", 'Shared mailbox', 0, [Windows.Forms.MessageBoxIcon]::Question)
-
-# Import list of users and related sharedmailbox and rights
-$CSVInputFile = Select-FileDialog -Title 'Select CSV file' -Filter 'Fichier CSV (*.csv) |*.csv'
-$csvValues = Import-Csv $CSVInputFile -Delimiter ';'
-
-# Set parameter for delegation with a loop
-foreach ($line in $csvValues)
-{
-	$UserEmailAddress = $line.UserEmailAddress
-	$SharedboxName = $line.SharedboxName
-	$SendAs = $line.SendAs
-	$Automapping = $line.Automapping
-	switch ($SendAs)	{
-		'Oui' { $SendAs = 'Yes' }
-		'Non' { $SendAs = 'No' }
-		default { $SendAs = $false }
-	}
-		switch ($Automapping) {
-		'Oui' { $Automapping = $true }
-		'Non' { $Automapping = $false }
-		default { $Automapping = $true }
-	}
-	
-	Write-Host $UserEmailAddress $SharedboxName $SendAs $Automapping
-	
-	#Adding users to the shared mailbox is a two-step process. First, we'll need to give the user access to the mailbox
-	Add-MailboxPermission -Identity $SharedboxName -AccessRights 'FullAccess' -InheritanceType All -AutoMapping:$Automapping -User $UserEmailAddress
-	
-	if ($SendAs -eq 'Yes')
-	{
-		#Give the end user permission to send as the account
-		Add-RecipientPermission -Identity $SharedboxName -AccessRights SendAs -Confirm:$false -Trustee $UserEmailAddress
-	}
+    [pscustomobject]@{
+        Mailbox         = $address
+        Delegate        = $delegate
+        NeedsFullAccess = -not $fullAccess
+        NeedsSendAs     = $needsSendAs
+        AutoMapping     = $request.AutoMapping
+    }
 }
 
-
-[Windows.Forms.MessageBox]::Show(
-	"Action menée avec succès.
-", 'Boîte partagée', 0, [Windows.Forms.MessageBoxIcon]::Information)
-
-
-# Stop the connection to Office 365
-Disconnect-EXOnline
+foreach ($grant in $grants) {
+    $target = "$($grant.Delegate) on $($grant.Mailbox)"
+    if ($grant.NeedsFullAccess -and $PSCmdlet.ShouldProcess($target, 'Grant Full Access')) {
+        Add-MailboxPermission -Identity $grant.Mailbox -User $grant.Delegate -AccessRights FullAccess -InheritanceType All -AutoMapping:$grant.AutoMapping -Confirm:$false -ErrorAction Stop | Out-Null
+    }
+    if ($grant.NeedsSendAs -and $PSCmdlet.ShouldProcess($target, 'Grant Send As')) {
+        Add-RecipientPermission -Identity $grant.Mailbox -Trustee $grant.Delegate -AccessRights SendAs -Confirm:$false -ErrorAction Stop | Out-Null
+    }
+}
